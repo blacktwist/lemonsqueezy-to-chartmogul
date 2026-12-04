@@ -1,6 +1,7 @@
 import "varlock/auto-load";
 import { ENV } from "varlock/env";
 import axios from "axios";
+import { waitUntilEmpty } from "./wait-until-empty.js";
 
 const CHARTMOGUL_API_KEY = ENV.CHARTMOGUL_API_KEY;
 
@@ -147,30 +148,15 @@ export const getAllChartMogulInvoices = async () => {
   return allInvoices;
 };
 
-const VERIFY_DELETE_MAX_ATTEMPTS = 10;
-const VERIFY_DELETE_DELAY_MS = 3000;
+// Deleting ~600 customers takes ChartMogul minutes to settle, so wait as long as
+// the count keeps dropping: abort after ~1 minute with no progress, or 15 minutes overall.
+const VERIFY_DELETE_OPTIONS = {
+  delayMs: 5000,
+  maxChecksWithoutProgress: 12,
+  timeoutMs: 15 * 60 * 1000,
+};
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const waitUntilEmpty = async (
-  fetchAll: () => Promise<any[]>,
-  label: string
-) => {
-  for (let attempt = 1; attempt <= VERIFY_DELETE_MAX_ATTEMPTS; attempt++) {
-    const remaining = await fetchAll();
-    if (remaining.length === 0) {
-      console.log(`Confirmed all ${label} are gone.`);
-      return;
-    }
-    console.log(
-      `${remaining.length} ${label} still visible after deletion (attempt ${attempt}/${VERIFY_DELETE_MAX_ATTEMPTS}), waiting for ChartMogul to catch up...`
-    );
-    await sleep(VERIFY_DELETE_DELAY_MS);
-  }
-  throw new Error(
-    `${label} still present in ChartMogul after ${VERIFY_DELETE_MAX_ATTEMPTS} checks; aborting sync to avoid importing on top of stale data.`
-  );
-};
 
 const DELETE_MAX_RETRIES = 4;
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
@@ -230,13 +216,17 @@ export const deleteAllChartMogulData = async () => {
     const customers = await getAllChartMogulCustomers();
     await deleteAll(customers, "customer", (c) => `/customers/${c.uuid}`);
 
-    await waitUntilEmpty(getAllChartMogulCustomers, "customers");
+    await waitUntilEmpty(
+      getAllChartMogulCustomers,
+      "customers",
+      VERIFY_DELETE_OPTIONS
+    );
 
     console.log("Deleting all plans...");
     const plans = await getAllChartMogulPlans();
     await deleteAll(plans, "plan", (p) => `/plans/${p.uuid}`);
 
-    await waitUntilEmpty(getAllChartMogulPlans, "plans");
+    await waitUntilEmpty(getAllChartMogulPlans, "plans", VERIFY_DELETE_OPTIONS);
 
     console.log("All ChartMogul data deleted successfully!");
   } catch (error: any) {
