@@ -12,6 +12,7 @@ import {
   getPlanExternalId,
   shouldCancelInChartMogul,
   getCancellationDate,
+  getLastPaidPeriodEnd,
 } from "./sync-utils.js";
 
 describe("calculateTaxFromGross", () => {
@@ -521,6 +522,19 @@ describe("getCancellationDate", () => {
     ).toBe("2026-05-31T00:00:00.000Z");
   });
 
+  it("uses the end of the last paid period for expired subscriptions that expired after dunning", () => {
+    // Renewal failed on Aug 14; Lemon Squeezy only expired it on Oct 28
+    expect(
+      getCancellationDate({
+        status: "expired",
+        lastPaidPeriodEnd: new Date("2026-08-14T00:00:00Z"),
+        endsAt: "2026-10-28T00:06:00Z",
+        updatedAt: "2026-10-28T00:06:00Z",
+        now,
+      })
+    ).toBe("2026-08-14T00:00:00.000Z");
+  });
+
   it("falls back to updated_at for expired subscriptions without ends_at", () => {
     expect(
       getCancellationDate({
@@ -531,5 +545,51 @@ describe("getCancellationDate", () => {
         now,
       })
     ).toBe("2026-06-01T00:00:00.000Z");
+  });
+});
+
+describe("getLastPaidPeriodEnd", () => {
+  const inv = (status: string, billing_at: string) => ({
+    attributes: { status, billing_at, created_at: billing_at },
+  });
+
+  it("returns the end of the latest paid invoice's service period", () => {
+    const end = getLastPaidPeriodEnd(
+      [
+        inv("paid", "2026-06-14T00:00:00Z"),
+        inv("paid", "2026-07-14T00:00:00Z"),
+        inv("void", "2026-08-14T00:00:00Z"),
+        inv("pending", "2026-09-14T00:00:00Z"),
+      ],
+      "month",
+      1
+    );
+    expect(end?.toISOString()).toBe("2026-08-14T00:00:00.000Z");
+  });
+
+  it("uses the plan interval", () => {
+    const end = getLastPaidPeriodEnd(
+      [inv("paid", "2025-12-07T00:00:00Z")],
+      "year",
+      1
+    );
+    expect(end?.toISOString()).toBe("2026-12-07T00:00:00.000Z");
+  });
+
+  it("counts refunded invoices, which are still imported into ChartMogul", () => {
+    // Cancelling before an imported invoice's service period ends would
+    // leave that invoice looking like a reactivation
+    const end = getLastPaidPeriodEnd(
+      [inv("paid", "2026-07-24T00:00:00Z"), inv("refunded", "2026-08-24T00:00:00Z")],
+      "month",
+      1
+    );
+    expect(end?.toISOString()).toBe("2026-09-24T00:00:00.000Z");
+  });
+
+  it("returns undefined when nothing was paid", () => {
+    expect(
+      getLastPaidPeriodEnd([inv("pending", "2026-08-14T00:00:00Z")], "month", 1)
+    ).toBeUndefined();
   });
 });

@@ -205,8 +205,35 @@ export function shouldCancelInChartMogul(status: string): boolean {
 }
 
 /**
+ * End of the service period of a subscription's latest imported invoice
+ * (paid or refunded, see shouldSkipInvoiceStatus), or undefined if none.
+ * Refunded invoices count because they are still imported: cancelling before
+ * their service period ends would leave that invoice after the churn date.
+ */
+export function getLastPaidPeriodEnd(
+  invoices: any[],
+  intervalUnit: "month" | "year",
+  intervalCount: number = 1
+): Date | undefined {
+  let latest: Date | undefined;
+  for (const invoice of invoices) {
+    if (shouldSkipInvoiceStatus(invoice.attributes.status)) continue;
+    const end = calculateServicePeriodEnd(
+      new Date(invoice.attributes.billing_at || invoice.attributes.created_at),
+      intervalUnit,
+      intervalCount
+    );
+    if (!latest || end > latest) latest = end;
+  }
+  return latest;
+}
+
+/**
  * Pick the date a non-active subscription should stop contributing MRR.
- * - expired: Lemon Squeezy's ends_at (falls back to updated_at)
+ * - expired: the earlier of ends_at (falls back to updated_at) and the end of
+ *   the last paid period. A failed renewal sits in dunning for ~75 days before
+ *   Lemon Squeezy expires it, and ends_at is the expiry date, not the date
+ *   the customer stopped paying.
  * - others: end of the last paid service period (falls back to updated_at)
  * Never in the future, so MRR drops as soon as Lemon Squeezy stops counting it.
  */
@@ -218,10 +245,16 @@ export function getCancellationDate(params: {
   now: Date;
 }): string {
   const { status, lastPaidPeriodEnd, endsAt, updatedAt, now } = params;
-  const candidate =
-    status === "expired"
-      ? new Date(endsAt || updatedAt)
-      : lastPaidPeriodEnd ?? new Date(updatedAt);
+  let candidate: Date;
+  if (status === "expired") {
+    const expiredAt = new Date(endsAt || updatedAt);
+    candidate =
+      lastPaidPeriodEnd && lastPaidPeriodEnd < expiredAt
+        ? lastPaidPeriodEnd
+        : expiredAt;
+  } else {
+    candidate = lastPaidPeriodEnd ?? new Date(updatedAt);
+  }
   return (candidate > now ? now : candidate).toISOString();
 }
 

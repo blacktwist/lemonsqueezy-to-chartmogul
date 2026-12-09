@@ -27,6 +27,7 @@ import {
   getPlanExternalId,
   shouldCancelInChartMogul,
   getCancellationDate,
+  getLastPaidPeriodEnd,
 } from "./libs/sync-utils.js";
 
 const CHARTMOGUL_DATA_SOURCE_UUID = ENV.CHARTMOGUL_DATA_SOURCE_UUID;
@@ -301,6 +302,51 @@ async function importData() {
     const subscriptions = await getAllLemonSqueezySubscriptions();
     console.log(`Found ${subscriptions.length} subscriptions in LemonSqueezy`);
 
+    const allSubscriptionInvoices =
+      await getAllLemonSqueezySubscriptionInvoices();
+    console.log(
+      `Found ${allSubscriptionInvoices.length} subscription invoices in LemonSqueezy`
+    );
+
+    // Group invoices by subscription
+    const invoicesBySubscription = new Map<string, any[]>();
+    for (const invoice of allSubscriptionInvoices) {
+      const subscriptionId = invoice.attributes.subscription_id?.toString();
+      if (!subscriptionId) continue;
+
+      if (!invoicesBySubscription.has(subscriptionId)) {
+        invoicesBySubscription.set(subscriptionId, []);
+      }
+      invoicesBySubscription.get(subscriptionId)!.push(invoice);
+    }
+
+    // End of the latest paid (or refunded) service period per subscription,
+    // used to date the expired cancellation event below and in step 5.
+    // A renewal that fails sits in dunning ~75 days before Lemon Squeezy
+    // expires it, so ends_at alone kept MRR long after payments stopped.
+    const lastPaidPeriodEndBySubscription = new Map<string, Date>();
+    for (const subscription of subscriptions) {
+      const plan = existingChartMogulPlans.find(
+        (p) =>
+          p.external_id ===
+          getPlanExternalId(
+            subscription.attributes.product_id,
+            subscription.attributes.variant_id
+          )
+      );
+      const lastPaidPeriodEnd = getLastPaidPeriodEnd(
+        invoicesBySubscription.get(subscription.id.toString()) || [],
+        (plan?.interval_unit || "month") as "month" | "year",
+        plan?.interval_count || 1
+      );
+      if (lastPaidPeriodEnd) {
+        lastPaidPeriodEndBySubscription.set(
+          subscription.id.toString(),
+          lastPaidPeriodEnd
+        );
+      }
+    }
+
     for (const subscription of subscriptions) {
       console.log("Processing subscription:", {
         id: subscription.id,
@@ -407,6 +453,15 @@ async function importData() {
               );
             }
           } else if (subscription.attributes.status === "expired") {
+            const expiredAt = getCancellationDate({
+              status: "expired",
+              lastPaidPeriodEnd: lastPaidPeriodEndBySubscription.get(
+                subscription.id.toString()
+              ),
+              endsAt: subscription.attributes.ends_at,
+              updatedAt: subscription.attributes.updated_at,
+              now: new Date(),
+            });
             try {
               await chartMogulApi.post("/subscription_events", {
                 subscription_event: {
@@ -414,12 +469,8 @@ async function importData() {
                   customer_external_id: customer.external_id,
                   data_source_uuid: CHARTMOGUL_DATA_SOURCE_UUID,
                   event_type: "subscription_cancelled",
-                  event_date:
-                    subscription.attributes.ends_at ||
-                    subscription.attributes.updated_at,
-                  effective_date:
-                    subscription.attributes.ends_at ||
-                    subscription.attributes.updated_at,
+                  event_date: expiredAt,
+                  effective_date: expiredAt,
                   subscription_external_id: subscription.id.toString(),
                   plan_external_id: planExternalId,
                   currency: order.data.attributes.currency,
@@ -482,27 +533,6 @@ async function importData() {
 
     // 4. Export and import invoices
     console.log("Exporting and importing invoices...");
-    const allSubscriptionInvoices =
-      await getAllLemonSqueezySubscriptionInvoices();
-    console.log(
-      `Found ${allSubscriptionInvoices.length} subscription invoices in LemonSqueezy`
-    );
-
-    // End of the latest paid service period per subscription, used in step 5
-    const lastPaidPeriodEndBySubscription = new Map<string, Date>();
-
-    // Group invoices by subscription
-    const invoicesBySubscription = new Map<string, any[]>();
-    for (const invoice of allSubscriptionInvoices) {
-      const subscriptionId = invoice.attributes.subscription_id?.toString();
-      if (!subscriptionId) continue;
-
-      if (!invoicesBySubscription.has(subscriptionId)) {
-        invoicesBySubscription.set(subscriptionId, []);
-      }
-      invoicesBySubscription.get(subscriptionId)!.push(invoice);
-    }
-
     // Process each subscription's invoices
     for (const [subscriptionId, invoices] of invoicesBySubscription) {
       try {
@@ -735,15 +765,6 @@ async function importData() {
                 invoiceData
               );
               console.log(`Imported subscription invoice: ${lsInvoice.id}`);
-              if (lsInvoice.attributes.status === "paid") {
-                const prev = lastPaidPeriodEndBySubscription.get(subscriptionId);
-                if (!prev || servicePeriodEnd > prev) {
-                  lastPaidPeriodEndBySubscription.set(
-                    subscriptionId,
-                    servicePeriodEnd
-                  );
-                }
-              }
             } catch (importError: any) {
               console.error(
                 "Error importing subscription invoice:",
